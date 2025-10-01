@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+lidar_process.py
+Пайплайн обробки LiDAR:
+1) Читання LAS/LAZ; за потреби clip за bbox або полігоном AOI
+2) Voxel downsample (полегшення обсягу)
+3) Кластеризація DBSCAN (локалізація об'єктів)
+4) Обчислення дескрипторів кластерів (геометричні/спектральні)
+5) Експорт: GeoPackage (точки-центроїди) + JSON (дескриптори)
+
+Запуск (приклад):
+python lidar_process.py \
+  --input site.laz \
+  --outdir ./out \
+  --epsg 3857 \
+  --voxel 0.05 \
+  --dbscan_eps 0.6 \
+  --dbscan_minpts 40 \
+  --bbox 355000,5604000,355200,5604200
+# АБО з полігоном AOI:
+# --aoi aoi.geojson
+"""
+
+import json
+import os
+import tempfile
+import argparse
+from pathlib import Path
+
+import numpy as np
+
+# PDAL для clip/downsample
+import pdal
+# laspy для читання/роботи з атрибутами
+import laspy
+# кластеризація
+from sklearn.cluster import DBSCAN
+
+# гео-експорт
+import geopandas as gpd
+from shapely.geometry import Point, Polygon
+from shapely.ops import unary_union
+from shapely import convex_hull
+
+# проєкції (на випадок AOI у іншій СК)
+from pyproj import CRS, Transformer
+
+
+def run_pdal_pipeline(input_las, out_las, epsg, voxel=None, bbox=None, aoi_path=None):
+    """
+    Будує PDAL-пайплайн:
+    - optional: crop за bbox або полігоном AOI
+    - optional: voxelgrid (filters.voxelgrid)
+    - запис у out_las
+    """
+    stages = [
+        {"type": "readers.las", "filename": str(input_las)}
+    ]
+
+    if bbox:
+        xmin, ymin, xmax, ymax = bbox
+        stages.append({
+            "type": "filters.crop",
+            "bounds": f"([{xmin},{xmax}],[{ymin},{ymax}])"
+        })
+
+    if aoi_path:
+        stages.append({
+            "type": "filters.crop",
+            "polygon": str(Path(aoi_path).resolve())
+        })
+
+    if voxel and voxel > 0:
+        stages.append({
+            "type": "filters.voxelgrid",
+            "leaf_x": voxel, "leaf_y": voxel, "leaf_z": voxel
+        })
+
+    stages.append({"type": "filters.reprojection", "out_srs": f"EPSG:{epsg}"})
+    stages.append({"type": "writers.las", "filename": str(out_las)})
+
+    pipeline = pdal.Pipeline(json.dumps({"pipeline": stages}))
+    count = pipeline.execute()
+    return count
+
+
+def load_points(path_las):
+    """Завантажити точки з LAS/LAZ у numpy-масиви."""
+    with laspy.open(path_las) as f:
+        las = f.read()
+    x = las.x
+    y = las.y
+    z = las.z
+    # не всі хмари мають RGB
+    r = getattr(las, "red", None)
+    g = getattr(las, "green", None)
+    b = getattr(las, "blue", None)
+    return las, x, y, z, r, g, b
+
+
+def cluster_dbscan(x, y, eps=0.6, min_samples=40):
+    """DBSCAN по (x,y). Повертає labels для кожної точки."""
+    XY = np.vstack([x, y]).T
+    model = DBSCAN(eps=eps, min_samples=min_samples, metric="euclidean")
+    labels = model.fit_predict(XY)
+    return labels
+
+
+def cluster_descriptors(labels, x, y, z, r, g, b):
+    """
+    Обчислити дескриптори кластерів:
+    - n_points
+    - z_min/z_max/z_mean/z_std
+    - xy_centroid
+    - щільність (points / площа опуклої оболонки)
+    - прості RGB статистики (якщо є)
+    """
+    desc = []
+    unique = np.unique(labels[labels >= 0])  # пропускаємо noise = -1
+    for cid in unique:
+        mask = labels == cid
+        xi, yi, zi = x[mask], y[mask], z[mask]
+
+        if xi.size < 3:
+            # занадто мало точок для адекватної геометрії
+            continue
+
+        # центроїд
+        cx = float(np.mean(xi))
+        cy = float(np.mean(yi))
+        cz_mean = float(np.mean(zi))
+        zmin, zmax = float(np.min(zi)), float(np.max(zi))
+        zstd = float(np.std(zi))
+
+        # щільність через опуклу оболонку
+        try:
+            hull = Polygon(np.vstack([xi, yi]).T).convex_hull
+            area = float(hull.area) if hull and hull.is_valid else 0.0
+        except Exception:
+            area = 0.0
+        density = float(xi.size / area) if area > 0 else float("inf")
+
+        # RGB (може бути None)
+        rgb_stats = None
+        if r is not None and g is not None and b is not None:
+            ri, gi, bi = r[mask].astype(float), g[mask].astype(float), b[mask].astype(float)
+            rgb_stats = {
+                "r_mean": float(np.mean(ri)),
+                "g_mean": float(np.mean(gi)),
+                "b_mean": float(np.mean(bi)),
+                "r_std": float(np.std(ri)),
+                "g_std": float(np.std(gi)),
+                "b_std": float(np.std(bi))
+            }
+
+        desc.append({
+            "cluster_id": int(cid),
+            "n_points": int(xi.size),
+            "centroid": [cx, cy],
+            "z_min": zmin, "z_max": zmax, "z_mean": cz_mean, "z_std": zstd,
+            "density_pts_per_m2": density,
+            "rgb": rgb_stats
+        })
+    return desc
+
+
+def export_gpkg(descriptors, out_gpkg, layer_name="objects"):
+    """Експорт центроїдів кластерів у GeoPackage + атрибути."""
+    geoms = [Point(d["centroid"][0], d["centroid"][1]) for d in descriptors]
+    gdf = gpd.GeoDataFrame(descriptors, geometry=geoms, crs="EPSG:3857")
+    gdf.to_file(out_gpkg, layer=layer_name, driver="GPKG")
+
+
+def save_json(descriptors, out_json):
+    with open(out_json, "w", encoding="utf-8") as f:
+        json.dump(descriptors, f, ensure_ascii=False, indent=2)
+
+
+def parse_bbox(bbox_str):
+    # "xmin,ymin,xmax,ymax"
+    parts = [float(p) for p in bbox_str.split(",")]
+    assert len(parts) == 4
+    return parts
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--input", required=True, help="Вхідний LAS/LAZ")
+    ap.add_argument("--outdir", required=True, help="Каталог для результатів")
+    ap.add_argument("--epsg", type=int, default=3857, help="Цільова СК (EPSG)")
+    ap.add_argument("--voxel", type=float, default=0.05, help="Voxel size, м")
+    ap.add_argument("--dbscan_eps", type=float, default=0.6, help="DBSCAN eps (м)")
+    ap.add_argument("--dbscan_minpts", type=int, default=40, help="DBSCAN min_samples")
+    ap.add_argument("--bbox", type=str, help="xmin,ymin,xmax,ymax у цільовій СК")
+    ap.add_argument("--aoi", type=str, help="Полігон AOI (GeoJSON)")
+    args = ap.parse_args()
+
+    os.makedirs(args.outdir, exist_ok=True)
+    tmp_las = Path(args.outdir) / "tmp_processed.laz"
+    out_gpkg = Path(args.outdir) / "objects.gpkg"
+    out_json = Path(args.outdir) / "objects_descriptors.json"
+
+    bbox = parse_bbox(args.bbox) if args.bbox else None
+
+    # 1) PDAL: clip (bbox/aoi) + voxel + reprojection → tmp LAS/LAZ
+    print("[PDAL] running pipeline…")
+    run_pdal_pipeline(
+        input_las=args.input,
+        out_las=tmp_las,
+        epsg=args.epsg,
+        voxel=args.voxel,
+        bbox=bbox,
+        aoi_path=args.aoi
+    )
+
+    # 2) Завантаження в numpy
+    print("[LASPY] loading points…")
+    las, x, y, z, r, g, b = load_points(tmp_las)
+
+    # 3) Кластеризація
+    print("[DBSCAN] clustering…")
+    labels = cluster_dbscan(x, y, eps=args.dbscan_eps, min_samples=args.dbscan_minpts)
+
+    # 4) Дескриптори
+    print("[DESCRIPTORS] computing…")
+    desc = cluster_descriptors(labels, x, y, z, r, g, b)
+
+    # 5) Експорт
+    print("[EXPORT] writing GeoPackage & JSON…")
+    export_gpkg(desc, out_gpkg, layer_name="detected_objects")
+    save_json(desc, out_json)
+
+    print("Done.")
+    print(f"• GeoPackage: {out_gpkg}")
+    print(f"• JSON:       {out_json}")
+
+
+if __name__ == "__main__":
+    main()
